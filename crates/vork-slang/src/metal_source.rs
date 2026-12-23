@@ -61,6 +61,14 @@ pub fn for_architecture(source: &str, architecture: &str) -> Option<String> {
     outlined_variant(source)
 }
 
+/// Source for an Intel Mac. AMD and Intel GPUs have no `atomic_thread_fence`
+/// (Metal 3.2, Apple silicon), so the path-boundary allocator runs unordered
+/// there. Only scenes nesting more solids than the inline list holds reach it.
+pub fn for_intel_mac(source: &str, _architecture: &str) -> Option<String> {
+    const FENCE: &str = "atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device)";
+    source.contains(FENCE).then(|| source.replace(FENCE, "((void)0)"))
+}
+
 /// Slang preserves the source marker on every specialization. Only file-scope
 /// declarations get the attribute. Calls in function bodies remain untouched.
 /// Package preparation and runtime selection use the same transformation.

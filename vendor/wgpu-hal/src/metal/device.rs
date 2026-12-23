@@ -3287,20 +3287,33 @@ impl crate::Device for super::Device {
     ) -> Result<super::AccelerationStructure, crate::DeviceError> {
         let _admission = self.admit_memory(descriptor.label, || descriptor.size)?;
         autoreleasepool(|_| {
-            Ok(super::AccelerationStructure {
+            let structure = super::AccelerationStructure {
                 raw: self
                     .shared
                     .device
                     .newAccelerationStructureWithSize(descriptor.size as usize)
                     .ok_or(crate::DeviceError::OutOfMemory)?,
-            })
+            };
+            if !self.shared.has_residency_sets() {
+                self.shared
+                    .live_acceleration_structures
+                    .lock()
+                    .insert(structure.as_raw().as_ptr().cast::<()>() as usize, structure.raw.clone());
+            }
+            Ok(structure)
         })
     }
 
     unsafe fn destroy_acceleration_structure(
         &self,
-        _acceleration_structure: super::AccelerationStructure,
+        acceleration_structure: super::AccelerationStructure,
     ) {
+        if !self.shared.has_residency_sets() {
+            self.shared
+                .live_acceleration_structures
+                .lock()
+                .remove(&(acceleration_structure.as_raw().as_ptr().cast::<()>() as usize));
+        }
         // self.counters.acceleration_structures.sub(1);
     }
 

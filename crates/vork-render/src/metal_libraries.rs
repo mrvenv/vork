@@ -74,7 +74,12 @@ fn entry(
 
 pub(crate) fn install() {
     // Device-specific compiler workaround: M1/M2-family GPUs compile the field march as a call (#6664).
-    metal::DEVICE_SOURCE.get_or_init(|| vork_slang::metal_source::for_architecture);
+    // Intel Macs have no Apple GPU; their shaders lose the Apple-only device fence instead.
+    metal::DEVICE_SOURCE.get_or_init(|| if cfg!(target_arch = "x86_64") {
+        vork_slang::metal_source::for_intel_mac
+    } else {
+        vork_slang::metal_source::for_architecture
+    });
     metal::PACKAGED_LIBRARY.get_or_init(|| |source, math_mode| {
         let catalogue = catalogue()?;
         let store = crate::disk_cache::Store::host_paths();

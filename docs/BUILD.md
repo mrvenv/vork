@@ -252,6 +252,15 @@ wheel assembly rechecks that inventory before copying the signed bytes. The
 helper is compiled with the same explicit deployment target. Run
 `python3 scripts/check-macos-runtime /path/to/extracted-runtime` to inspect it.
 
+## Intel Mac (experimental)
+
+The `Intel Mac build` workflow builds an unsupported x86-64 package for macOS 14
+and later, with Slang compiled from the pinned source. It needs a GPU with Metal
+argument buffers tier 2, such as the AMD Radeon Pro cards. Scenes that trace rays
+are refused when the GPU does not offer ray tracing in render passes. Prebuilt
+OIDN, USD and OpenVDB components are not available for this platform. CI has no
+such GPU, so a green build says nothing about rendering.
+
 ## Reusing release shader compilation
 
 `python3 scripts/build-with-shader-cache --cache /path/to/fixed-cache -- cargo build --locked --release -p vork-cli`

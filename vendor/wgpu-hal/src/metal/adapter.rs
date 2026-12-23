@@ -630,6 +630,18 @@ impl super::CapabilitiesQuery {
                 timestamp_query_support.insert(TimestampQuerySupport::ON_BLIT_ENCODER);
             }
             // `TimestampQuerySupport::INSIDE_WGPU_PASSES` emerges from the other flags.
+        } else if available!(macos = 11.0, ios = 14.0, tvos = 14.0, visionos = 1.0)
+            && device.supportsCounterSampling(MTLCounterSamplingPoint::AtDrawBoundary)
+            && device.supportsCounterSampling(MTLCounterSamplingPoint::AtDispatchBoundary)
+            && device.supportsCounterSampling(MTLCounterSamplingPoint::AtBlitBoundary)
+        {
+            // Mac GPUs from AMD and Intel sample inside encoders only.
+            timestamp_query_support.insert(
+                TimestampQuerySupport::ON_RENDER_ENCODER
+                    | TimestampQuerySupport::ON_COMPUTE_ENCODER
+                    | TimestampQuerySupport::ON_BLIT_ENCODER
+                    | TimestampQuerySupport::EMULATED_BOUNDARIES,
+            );
         }
 
         let argument_buffers = available!(macos = 10.13, ios = 11.0, tvos = 11.0, visionos = 1.0)
@@ -1008,9 +1020,10 @@ impl super::CapabilitiesQuery {
             supports_cooperative_matrix: family_check
                 && (device.supportsFamily(MTLGPUFamily::Apple7)
                     || device.supportsFamily(MTLGPUFamily::Mac2)),
-            // https://developer.apple.com/documentation/metal/mtlresidencyset
+            // macOS 15 has MTLResidencySet; macOS 14 marks each structure resident
+            // on the encoder (AdapterShared::live_acceleration_structures).
             supports_raytracing: if available!(
-                macos = 15.0,
+                macos = 14.0,
                 ios = 18.0,
                 tvos = 18.0,
                 visionos = 2.0,

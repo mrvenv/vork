@@ -1,0 +1,97 @@
+# Experimental vork build for Intel Macs (macOS 14+). Produces an artifact only;
+# it publishes nothing. Slang is built from source because the official Intel
+# archive targets macOS 26.
+name: Intel Mac build
+on:
+  workflow_dispatch:
+  push:
+    branches: [intel-mac]
+permissions:
+  contents: read
+concurrency:
+  group: intel-mac-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  MACOSX_DEPLOYMENT_TARGET: "14.0"
+  CARGO_TERM_COLOR: always
+jobs:
+  build:
+    runs-on: macos-15-intel
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust 1.96
+        run: |
+          rustup toolchain install 1.96 --profile minimal
+          rustc +1.96 -vV
+      - name: Check the patched Metal backend first
+        run: cargo +1.96 check --locked -p wgpu
+      - name: Restore Slang
+        id: slang
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/slang
+          key: slang-macos14-x86_64-${{ hashFiles('dist/slang.json', '.github/workflows/intel-mac.yml') }}
+      - name: Build Slang for macOS 14
+        if: steps.slang.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          pin() { python3 -c "import json;print(json.load(open('dist/slang.json'))$1)"; }
+          version=$(pin "['version']")
+          commit=$(pin "['macos_source']['commit']")
+          python3 -m venv "$RUNNER_TEMP/tools"
+          "$RUNNER_TEMP/tools/bin/pip" install \
+            "cmake==$(pin "['macos_source']['cmake']")" "ninja==$(pin "['macos_source']['ninja']")"
+          export PATH="$RUNNER_TEMP/tools/bin:$PATH"
+          flags=()
+          while IFS= read -r flag; do flags+=("$flag"); done < <(
+            python3 -c "import json;print('\n'.join(f for f in json.load(open('dist/slang.json'))['macos_source']['cmake_flags'] if 'RELEASE_LTO' not in f))")
+          src="$RUNNER_TEMP/slang-src"
+          git clone --depth 1 --branch "v$version" --recurse-submodules --shallow-submodules \
+            https://github.com/shader-slang/slang.git "$src"
+          test "$(git -C "$src" rev-parse HEAD)" = "$commit"
+          cd "$src"
+          cmake --preset default --fresh "${flags[@]}" -DSLANG_ENABLE_RELEASE_LTO=OFF \
+            -DCMAKE_OSX_ARCHITECTURES=x86_64 -DCMAKE_OSX_DEPLOYMENT_TARGET="$MACOSX_DEPLOYMENT_TARGET"
+          cmake --build build --config Release --parallel 4
+          cmake --install build --config Release --prefix "$RUNNER_TEMP/slang"
+          cmake --install build --config Release --component metadata --prefix "$RUNNER_TEMP/slang"
+          "$RUNNER_TEMP/slang/bin/slangc" -version
+      - name: Save Slang
+        if: steps.slang.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/slang
+          key: ${{ steps.slang.outputs.cache-primary-key }}
+      - name: Build vork
+        env:
+          VORK_SHADER_TARGETS: metal
+        run: |
+          set -euo pipefail
+          command -v nasm >/dev/null || brew install nasm
+          export VORK_SLANGC="$RUNNER_TEMP/slang/bin/slangc"
+          export LIBCLANG_PATH="$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/lib"
+          cargo +1.96 build --release --locked -p vork-cli
+      - name: Package
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/vork-intel-mac"
+          mkdir -p "$out"
+          cp target/release/vork target/release/vork-slang-filesystem LICENSE NOTICE "$out/"
+          cp -R "$RUNNER_TEMP/slang" "$out/slang"
+          cp -R examples "$out/examples"
+          # The package must start on macOS 14 and stand on its own.
+          for file in "$out/vork" "$out/vork-slang-filesystem" "$out"/slang/bin/slangc "$out"/slang/lib/*.dylib; do
+            minimum=$(otool -l "$file" | awk '/LC_BUILD_VERSION/{b=1} b && $1=="minos"{print $2; exit}')
+            echo "$minimum $file"
+            test "${minimum%%.*}" -le 14
+          done
+          otool -L "$out/vork"
+          if otool -L "$out/vork" | grep -E '/usr/local|/opt/homebrew'; then exit 1; fi
+          env -u VORK_SLANGC "$out/vork" --help >/dev/null
+          tar -C "$RUNNER_TEMP" -czf vork-intel-mac.tar.gz vork-intel-mac
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vork-intel-mac
+          path: vork-intel-mac.tar.gz
+          if-no-files-found: error

@@ -8,7 +8,8 @@ use objc2_metal::{
     MTLBlitPassDescriptor, MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder,
     MTLCommandQueue, MTLComputeCommandEncoder, MTLComputePassDescriptor, MTLCounterDontSample,
     MTLDevice, MTLLoadAction, MTLPrimitiveType, MTLRenderCommandEncoder, MTLRenderPassDescriptor,
-    MTLRenderStages, MTLResidencySet, MTLResidencySetDescriptor, MTLSamplerState, MTLScissorRect,
+    MTLRenderStages, MTLResidencySet, MTLResidencySetDescriptor, MTLResourceUsage, MTLSamplerState,
+    MTLScissorRect,
     MTLSize, MTLStoreAction, MTLTexture, MTLVertexAmplificationViewMapping, MTLViewport,
     MTLVisibilityResultMode,
 };
@@ -40,6 +41,7 @@ impl Default for super::CommandState {
             vertex_buffer_size_map: Default::default(),
             immediates: Vec::new(),
             pending_timer_queries: Vec::new(),
+            pass_end_timestamp: None,
             uses_acceleration_structure: false,
         }
     }
@@ -325,6 +327,51 @@ impl super::CommandEncoder {
         }
     }
 
+    fn emulates_pass_timestamps(&self) -> bool {
+        self.shared
+            .private_caps
+            .timestamp_query_support
+            .contains(TimestampQuerySupport::EMULATED_BOUNDARIES)
+    }
+
+    /// Take the samples due at the start of the pass that just opened, and
+    /// remember the one due at its end.
+    fn sample_pass_start(
+        &mut self,
+        writes: Option<&crate::PassTimestampWrites<'_, super::QuerySet>>,
+    ) {
+        let mut samples = core::mem::take(&mut self.state.pending_timer_queries);
+        self.state.pass_end_timestamp = None;
+        if let Some(writes) = writes {
+            if let Some(index) = writes.beginning_of_pass_write_index {
+                samples.push((writes.query_set.clone(), index));
+            }
+            self.state.pass_end_timestamp = writes
+                .end_of_pass_write_index
+                .map(|index| (writes.query_set.clone(), index));
+        }
+        for (set, index) in &samples {
+            self.sample_in_pass(set, *index);
+        }
+    }
+
+    fn sample_pass_end(&mut self) {
+        if let Some((set, index)) = self.state.pass_end_timestamp.take() {
+            self.sample_in_pass(&set, index);
+        }
+    }
+
+    fn sample_in_pass(&self, set: &super::QuerySet, index: u32) {
+        let buffer = set.counter_sample_buffer.as_ref().unwrap();
+        unsafe {
+            if let Some(encoder) = &self.state.render {
+                encoder.sampleCountersInBuffer_atSampleIndex_withBarrier(buffer, index as _, true);
+            } else if let Some(encoder) = &self.state.compute {
+                encoder.sampleCountersInBuffer_atSampleIndex_withBarrier(buffer, index as _, true);
+            }
+        }
+    }
+
     fn begin_pass(&mut self) {
         self.order_timestamp_reuse();
         self.timestamp_barrier_needed = true;
@@ -401,6 +448,25 @@ impl super::CommandEncoder {
                                     MTLRenderStages::Vertex | MTLRenderStages::Fragment,
                                 ),
                             _ => unreachable!("AS queries require vertex, fragment or compute"),
+                        }
+                        if !self.shared.has_residency_sets() {
+                            for structure in
+                                self.shared.live_acceleration_structures.lock().values()
+                            {
+                                let resource = ProtocolObject::from_ref(&**structure);
+                                match encoder {
+                                    Encoder::Compute(enc) => {
+                                        enc.useResource_usage(resource, MTLResourceUsage::Read)
+                                    }
+                                    Encoder::Vertex(enc) | Encoder::Fragment(enc) => enc
+                                        .useResource_usage_stages(
+                                            resource,
+                                            MTLResourceUsage::Read,
+                                            MTLRenderStages::Vertex | MTLRenderStages::Fragment,
+                                        ),
+                                    _ => {}
+                                }
+                            }
                         }
                         self.state.uses_acceleration_structure = true;
                     }
@@ -950,6 +1016,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         assert!(self.state.blit.is_none());
         assert!(self.state.compute.is_none());
         assert!(self.state.render.is_none());
+        let emulated = self.emulates_pass_timestamps();
 
         autoreleasepool(|_| {
             let descriptor = MTLRenderPassDescriptor::new();
@@ -1055,14 +1122,17 @@ impl crate::CommandEncoder for super::CommandEncoder {
                 sba_descriptor
             };
 
-            for (set, index) in self.state.pending_timer_queries.drain(..) {
-                let sba_descriptor = next_sba_descriptor();
-                sba_descriptor.setSampleBuffer(Some(set.counter_sample_buffer.as_ref().unwrap()));
-                unsafe { sba_descriptor.setStartOfVertexSampleIndex(index as _) };
-                unsafe { sba_descriptor.setEndOfFragmentSampleIndex(MTLCounterDontSample) };
+            if !emulated {
+                for (set, index) in self.state.pending_timer_queries.drain(..) {
+                    let sba_descriptor = next_sba_descriptor();
+                    sba_descriptor
+                        .setSampleBuffer(Some(set.counter_sample_buffer.as_ref().unwrap()));
+                    unsafe { sba_descriptor.setStartOfVertexSampleIndex(index as _) };
+                    unsafe { sba_descriptor.setEndOfFragmentSampleIndex(MTLCounterDontSample) };
+                }
             }
 
-            if let Some(ref timestamp_writes) = desc.timestamp_writes {
+            if let Some(timestamp_writes) = desc.timestamp_writes.as_ref().filter(|_| !emulated) {
                 let sba_descriptor = next_sba_descriptor();
                 sba_descriptor.setSampleBuffer(Some(
                     timestamp_writes
@@ -1127,11 +1197,15 @@ impl crate::CommandEncoder for super::CommandEncoder {
             }
             self.state.render = Some(encoder);
         });
+        if emulated {
+            self.sample_pass_start(desc.timestamp_writes.as_ref());
+        }
 
         Ok(())
     }
 
     unsafe fn end_render_pass(&mut self) {
+        self.sample_pass_end();
         let encoder = self.state.render.take().unwrap();
         if self.state.uses_acceleration_structure {
             encoder.updateFence_afterStages(
@@ -1748,12 +1822,15 @@ impl crate::CommandEncoder for super::CommandEncoder {
         debug_assert!(self.state.compute.is_none());
         debug_assert!(self.state.render.is_none());
 
+        let emulated = self.emulates_pass_timestamps();
         let raw = self.raw_cmd_buf.as_ref().unwrap();
 
         autoreleasepool(|_| {
             // TimeStamp Queries and ComputePassDescriptor were both introduced in Metal 2.3 (macOS 11, iOS 14)
             // and we currently only need ComputePassDescriptor for timestamp queries
-            let encoder = if self.shared.private_caps.timestamp_query_support.is_empty() {
+            let encoder = if self.shared.private_caps.timestamp_query_support.is_empty()
+                || emulated
+            {
                 raw.computeCommandEncoder().unwrap()
             } else {
                 let descriptor = MTLComputePassDescriptor::new();
@@ -1813,8 +1890,12 @@ impl crate::CommandEncoder for super::CommandEncoder {
 
             self.state.compute = Some(encoder.to_owned());
         });
+        if emulated {
+            self.sample_pass_start(desc.timestamp_writes.as_ref());
+        }
     }
     unsafe fn end_compute_pass(&mut self) {
+        self.sample_pass_end();
         let encoder = self.state.compute.take().unwrap();
         if self.state.uses_acceleration_structure {
             encoder.updateFence(&self.queue_shared.acceleration_structure_fence);
@@ -1973,6 +2054,10 @@ impl crate::CommandEncoder for super::CommandEncoder {
         let Some(first_command_buffer) = command_buffers.first() else {
             return;
         };
+        // Before macOS 15 the encoders already marked every structure resident.
+        if !objc2::available!(macos = 15.0, ios = 18.0, tvos = 18.0, visionos = 2.0) {
+            return;
+        }
         let desc = MTLResidencySetDescriptor::new();
         desc.setLabel(first_command_buffer.raw.label().as_deref());
         let residency_set = first_command_buffer

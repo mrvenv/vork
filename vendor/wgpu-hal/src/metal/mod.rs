@@ -213,6 +213,9 @@ bitflags!(
         const ON_COMPUTE_ENCODER = Self::STAGE_BOUNDARIES.bits() | (1 << 3);
         /// Within existing blit encoders.
         const ON_BLIT_ENCODER = Self::STAGE_BOUNDARIES.bits() | (1 << 4);
+        /// The GPU (AMD, Intel) cannot sample at encoder boundaries. Pass
+        /// timestamps are sampled inside the encoder, at its start and end.
+        const EMULATED_BOUNDARIES = 1 << 5;
 
         /// Within any wgpu render/compute pass.
         const INSIDE_WGPU_PASSES = Self::ON_RENDER_ENCODER.bits() | Self::ON_COMPUTE_ENCODER.bits();
@@ -401,6 +404,10 @@ struct AdapterShared {
     private_texture_format_caps: PrivateTextureFormatCapabilities,
     settings: Settings,
     presentation_timer: time::PresentationTimer,
+    /// Live acceleration structures, tracked only before macOS 15, where no
+    /// residency set can make the BLASes behind a TLAS resident.
+    live_acceleration_structures:
+        Mutex<FastHashMap<usize, Retained<ProtocolObject<dyn MTLAccelerationStructure>>>>,
 }
 
 unsafe impl Send for AdapterShared {}
@@ -423,7 +430,13 @@ impl AdapterShared {
             device,
             settings: Settings::default(),
             presentation_timer: time::PresentationTimer::new(),
+            live_acceleration_structures: Mutex::new(FastHashMap::default()),
         }
+    }
+
+    /// `MTLResidencySet` arrived in macOS 15, together with Metal 3.2.
+    fn has_residency_sets(&self) -> bool {
+        self.private_caps.msl_version >= MTLLanguageVersion::Version3_2
     }
 
     fn expose(device: Retained<ProtocolObject<dyn MTLDevice>>) -> crate::ExposedAdapter<Api> {
@@ -1173,6 +1186,8 @@ struct CommandState {
 
     /// Timer query that should be executed when the next pass starts.
     pending_timer_queries: Vec<(QuerySet, u32)>,
+    /// End-of-pass sample to take inside the open encoder (`EMULATED_BOUNDARIES`).
+    pass_end_timestamp: Option<(QuerySet, u32)>,
     uses_acceleration_structure: bool,
 }
 

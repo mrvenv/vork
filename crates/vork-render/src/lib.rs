@@ -725,7 +725,13 @@ struct AdapterRequirements {
 impl AdapterRequirements {
     fn new(requested_rays: wgpu::Features, selected: Option<GpuSelection>) -> Self {
         Self {
-            required: rt::HIT_BUFFER_FEATURES | wgpu::Features::EXPERIMENTAL_RAY_QUERY,
+            // Intel Macs may lack ray queries. Raster scenes still open there;
+            // rt::require refuses a scene that traces rays, naming the option.
+            required: if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+                rt::HIT_BUFFER_FEATURES
+            } else {
+                rt::HIT_BUFFER_FEATURES | wgpu::Features::EXPERIMENTAL_RAY_QUERY
+            },
             requested_rays,
             allow_cpu: cfg!(any(test, feature = "test-support")) || selected == Some(GpuSelection::Cpu),
         }

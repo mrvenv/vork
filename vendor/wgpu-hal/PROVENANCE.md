@@ -300,3 +300,8 @@ Local patch (diagnostic, opt-in): `src/vulkan/instance.rs` enables
 `InstanceFlags::DEBUG` shader debug instrumentation) and `src/vulkan/device.rs`
 exposes `Device::set_object_name` so Vulkan path pipelines receive verified
 per-creation debug names alongside wgpu-created pipelines.
+
+Local patch: Intel Mac support (experimental). `src/metal/{mod,adapter,command,device}.rs`
+sample pass timestamps inside encoders when the GPU lacks `AtStageBoundary`
+(`EMULATED_BOUNDARIES`), and before macOS 15 mark live acceleration structures
+resident with `useResource` in place of `MTLResidencySet`.

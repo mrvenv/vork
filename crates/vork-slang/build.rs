@@ -83,7 +83,7 @@ fn main() {
             .arg("-o")
             .arg(&output);
         if std::env::var("CARGO_CFG_TARGET_OS").unwrap() == "macos" {
-            command.arg(format!("-mmacosx-version-min={}", include_str!("../../dist/macos-minimum.txt").trim()));
+            command.arg(format!("-mmacosx-version-min={}", macos_minimum()));
         }
         if std::env::var("CARGO_CFG_TARGET_OS").unwrap() == "linux" {
             command.arg("-ldl");
@@ -106,7 +106,7 @@ fn main() {
         if std::env::var("CARGO_CFG_TARGET_OS").unwrap() == "macos" {
             inproc.flag(format!(
                 "-mmacosx-version-min={}",
-                include_str!("../../dist/macos-minimum.txt").trim()
+                macos_minimum()
             ));
         }
     }
@@ -144,6 +144,15 @@ fn main() {
     println!("cargo:rerun-if-env-changed=VORK_PRIVATE_TESTS");
     if std::env::var("VORK_PRIVATE_TESTS").as_deref() == Ok("1") {
         println!("cargo:rustc-cfg=vork_private_tests");
+    }
+}
+
+/// Intel Macs are an experimental source build with their own, older floor.
+fn macos_minimum() -> &'static str {
+    if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86_64") {
+        "14.0"
+    } else {
+        include_str!("../../dist/macos-minimum.txt").trim()
     }
 }
 
